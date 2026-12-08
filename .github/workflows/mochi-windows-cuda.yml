@@ -39,10 +39,24 @@ jobs:
           cuda: '13.0.2'
           method: 'network'
 
-      - name: MSVC x64 environment
+      # CUDA 13.0 accepts Visual Studio 2019 and 2022 only; the windows-2025 image's default is Visual Studio 2026 (18),
+      # so make sure the VS 2022 C++ build tools are there and select them.
+      - name: Visual Studio 2022 C++ build tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $have = & $vswhere -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($have) { Write-Output "VS 2022 found: $have" } else {
+            Write-Output "VS 2022 not found; installing the build tools"
+            choco install visualstudio2022buildtools -y --no-progress --package-parameters "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart"
+            & $vswhere -version "[17.0,18.0)" -products * -property installationPath
+          }
+
+      - name: MSVC x64 environment (VS 2022)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          vsversion: '2022'
 
       - name: CMake and Ninja
         run: python -m pip install cmake ninja
