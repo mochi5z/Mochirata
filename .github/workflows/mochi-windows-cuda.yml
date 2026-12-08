@@ -1,4 +1,4 @@
-# Mochirata: build the Windows NVIDIA (CUDA 13) engine package on a GitHub-hosted Windows runner.
+# Mochirata: build the Windows NVIDIA (CUDA 13) engine package on a GitHub-hosted Windows runner (2026-12-08).
 # The runner has no GPU, so this only compiles and packages; the engine is tested on the target PC.
 # The package goes to a pre-release of this repository (tag build-<branch>-<run number>).
 name: Mochirata Windows CUDA build
