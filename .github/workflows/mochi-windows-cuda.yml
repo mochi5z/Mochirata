@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-2025   # windows-2022 stayed queued with no runner (2026-12-08)
     timeout-minutes: 330
     env:
       ARCHS: "86;89"        # RTX 3090 (sm_86) and RTX 4090 (sm_89); the last one also gets PTX
