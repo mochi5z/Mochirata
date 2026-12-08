@@ -240,6 +240,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <string>
 #include <set>
 #include <unordered_map>
+#include "strata/core/mochi.hpp"   // Mochirata switches (all off by default)
 #include <vector>
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
@@ -9102,7 +9103,7 @@ int main(int argc, char** argv) {
     // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
     // the cache is sized; the mode is not entered later.
     if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
-                                                               o.resident_cpu_experts);
+                                                               o.resident_cpu_experts && !strata::mochi::resident_vram());
         keep != o.vram_reserve_mib) {
         std::fprintf(stderr, "strata generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
                              "stay in the reserve (%d MiB asked)\n", keep, o.vram_reserve_mib);
@@ -16750,7 +16751,7 @@ int main(int argc, char** argv) {
                 e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
                 return false;
             }
-            if (src.complement_ready()) {
+            if (src.complement_ready() && !strata::mochi::resident_vram()) {   // Mochirata M1: MOCHI_RESIDENT_VRAM=1 accepts it
                 e = "VRAM: not with the resident low-RAM mode (the cache holds experts RAM does not)";
                 return false;
             }
