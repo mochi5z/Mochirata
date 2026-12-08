@@ -1243,6 +1243,9 @@ private:
     std::atomic<uint64_t> ahead_reads_{0}, ahead_drops_{0};
     void direct_ahead(int64_t layer, const int64_t* experts, int64_t n);
     void ahead_stop();
+    bool ahead_take(int64_t key);   ///< a queued (not yet started) read ahead of `key`, taken back by the demand (stage_mu_ held)
+    std::atomic<uint64_t> ahead_taken_{0};
+    std::atomic<bool> ahead_live_{false};
     // ---- the Linux I/O path (set_io_prefetch)
     bool io_pf_ = false;
     bool io_fill_ = false;                            ///< experts.bin: the workers only fill the page cache (large preads), no staging, nothing waits

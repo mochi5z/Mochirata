@@ -2449,9 +2449,13 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     };
     {
         std::unique_lock<std::mutex> lk(stage_mu_);
-        const bool have = claim_stage(key, v, fill);
+        bool have = claim_stage(key, v, fill);
         if (!have && !fill) return nullptr;
         dst = stage_buf_[v].get();
+        if (have && stage_busy_[v] && ahead_live_.load(std::memory_order_relaxed) && ahead_take(key)) {   // Mochirata M2: queued, not started
+            have = false;
+            fill = true;
+        }
         if (have) {
             // another thread (a prefetch, the adaptive tier) is filling it: wait for that
             stage_cv_.wait(lk, [&] { return !stage_busy_[v] || stage_key_[v] != key; });
@@ -2546,13 +2550,17 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             }
             size_t v = 0;
             bool fill = false;
-            if (!claim_stage(layer * n_expert_ + e, v, fill) && fill) {
+            const bool have = claim_stage(layer * n_expert_ + e, v, fill);
+            if (!have && fill) {
                 todo.push_back({v, layer, e, stage_buf_[v].get()});
                 if (pending != nullptr) pending[i] = 1;
                 if (warm_stamp_) {
                     const uint32_t s = warm_stamp_[index].load(std::memory_order_relaxed);
                     if (s != 0 && (uint64_t) s + 3 >= epoch_ + 1) warm_hits_.fetch_add(1, std::memory_order_relaxed);
                 }
+            } else if (have && ahead_live_.load(std::memory_order_relaxed) && stage_busy_[v] && ahead_take(layer * n_expert_ + e)) {
+                todo.push_back({v, layer, e, stage_buf_[v].get()});   // Mochirata M2: queued, not started - read it now
+                if (pending != nullptr) pending[i] = 1;
             } else if (pending != nullptr && fill == false) {
                 // being filled by another thread (a read ahead, the adaptive tier): not ready yet either
                 const auto it = stage_of_.find(layer * n_expert_ + e);
@@ -3528,6 +3536,7 @@ void FileExpertSource::direct_ahead(int64_t layer, const int64_t* experts, int64
         else {
             for (const AheadJob& a : jobs) ahead_q_.push_back(a);
             while (ahead_q_.size() > kAheadMax) { dropped.push_back(ahead_q_.front()); ahead_q_.pop_front(); }
+            if (ahead_th_.empty()) ahead_live_.store(true);
             if (ahead_th_.empty())
                 for (int t = 0; t < 2; ++t)
                     ahead_th_.emplace_back([this] {
@@ -3540,7 +3549,7 @@ void FileExpertSource::direct_ahead(int64_t layer, const int64_t* experts, int64
                                 ahead_cv_.wait(lk, [this] { return ahead_quit_ || !ahead_q_.empty(); });
                                 if (ahead_quit_ && ahead_q_.empty()) return;
                                 mine.clear();
-                                while (!ahead_q_.empty() && mine.size() < 16) { mine.push_back(ahead_q_.front()); ahead_q_.pop_front(); }
+                                while (!ahead_q_.empty() && mine.size() < 4) { mine.push_back(ahead_q_.back()); ahead_q_.pop_back(); }   // newest first
                             }
                             todo.clear();
                             for (const AheadJob& a : mine) todo.push_back({a.v, a.layer, a.e, a.dst});
@@ -3574,6 +3583,17 @@ void FileExpertSource::direct_ahead(int64_t layer, const int64_t* experts, int64
     }
 }
 
+bool FileExpertSource::ahead_take(int64_t key) {
+    std::lock_guard<std::mutex> lk(ahead_mu_);
+    for (auto it = ahead_q_.begin(); it != ahead_q_.end(); ++it)
+        if (it->layer * n_expert_ + it->e == key) {
+            ahead_q_.erase(it);
+            ahead_taken_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    return false;
+}
+
 void FileExpertSource::ahead_stop() {
     {
         std::lock_guard<std::mutex> lk(ahead_mu_);
@@ -3599,8 +3619,9 @@ void FileExpertSource::ahead_stop() {
         }
     }
     if (ahead_reads_.load() > 0 || ahead_drops_.load() > 0)
-        std::fprintf(stderr, "mochi M2: %llu experts read ahead unbuffered, %llu predictions dropped (queue full)\n",
-                     (unsigned long long) ahead_reads_.load(), (unsigned long long) ahead_drops_.load());
+        std::fprintf(stderr, "mochi M2: %llu experts read ahead unbuffered, %llu predictions dropped (queue full), %llu taken back by the demand\n",
+                     (unsigned long long) ahead_reads_.load(), (unsigned long long) ahead_drops_.load(),
+                     (unsigned long long) ahead_taken_.load());
 }
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
