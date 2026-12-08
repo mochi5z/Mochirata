@@ -3541,6 +3541,7 @@ void FileExpertSource::direct_ahead(int64_t layer, const int64_t* experts, int64
                 for (int t = 0; t < 2; ++t)
                     ahead_th_.emplace_back([this] {
                         strata::platform::name_this_thread("mochi-ahead");
+                        strata::aux_cpus::pin_current_thread();   // off the compute pool's cores, as the look-ahead
                         std::vector<AheadJob> mine;
                         std::vector<Fill> todo;
                         for (;;) {
