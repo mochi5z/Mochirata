@@ -1,4 +1,4 @@
-# Mochirata: check that hosted runners pick up jobs in this repository (Linux and Windows), 2026-12-08.
+# Mochirata: check that hosted runners pick up jobs in this repository (Linux and Windows), 2026-12-08 (re-run after the permission change).
 name: Mochirata runner probe
 on:
   push:
