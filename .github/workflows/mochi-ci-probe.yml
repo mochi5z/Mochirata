@@ -1,0 +1,14 @@
+# Mochirata: check that hosted runners pick up jobs in this repository (Linux and Windows), 2026-12-08.
+name: Mochirata runner probe
+on:
+  push:
+    branches: ['mochi/ci-probe']
+jobs:
+  probe:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "runner ok on ${{ matrix.os }}"
