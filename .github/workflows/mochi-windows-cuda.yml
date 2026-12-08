@@ -1,0 +1,81 @@
+# Mochirata: build the Windows NVIDIA (CUDA 13) engine package on a GitHub-hosted Windows runner.
+# The runner has no GPU, so this only compiles and packages; the engine is tested on the target PC.
+# The package goes to a pre-release of this repository (tag build-<branch>-<run number>).
+name: Mochirata Windows CUDA build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['mochi/**']
+    paths:
+      - 'engine/**'
+      - 'tools/packaging/**'
+      - '.github/workflows/mochi-windows-cuda.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mochi-win-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 330
+    env:
+      ARCHS: "86;89"        # RTX 3090 (sm_86) and RTX 4090 (sm_89); the last one also gets PTX
+      BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: CUDA 13.0 toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.0.2'
+          method: 'network'
+
+      - name: MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: CMake and Ninja
+        run: python -m pip install cmake ninja
+
+      - name: Tool versions
+        shell: pwsh
+        run: |
+          nvcc --version
+          cl 2>&1 | Select-Object -First 1
+          cmake --version | Select-Object -First 1
+          ninja --version
+          Write-Output "CUDA_PATH=$env:CUDA_PATH"
+
+      - name: Build the engine package
+        shell: pwsh
+        run: python tools/packaging/build_cuda_windows.py cuda13
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem out-engine-win-cuda13 -Directory | Select-Object -First 1
+          Get-ChildItem $dir.FullName -Recurse -File | ForEach-Object { "{0,14:N0}  {1}" -f $_.Length, $_.FullName.Substring($dir.FullName.Length + 1) }
+          Compress-Archive -Path "$($dir.FullName)\*" -DestinationPath "mochirata-$($dir.Name).zip"
+          $zip = Get-ChildItem "mochirata-*.zip" | Select-Object -First 1
+          (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $zip.Name | Out-File -Encoding ascii "$($zip.FullName).sha256"
+          Get-Content "$($zip.FullName).sha256"
+          "{0:N0} bytes" -f $zip.Length
+
+      - name: Publish as a pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_REF_NAME//\//-}-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" mochirata-*.zip mochirata-*.zip.sha256 --target "$GITHUB_SHA" --prerelease \
+            --title "$tag" --notes "Mochirata Windows CUDA 13 engine package, built from ${GITHUB_SHA} (archs ${ARCHS}) by run ${GITHUB_RUN_ID}."
