@@ -1688,6 +1688,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 }
 
 void FileExpertSource::close() {
+    ahead_stop();
     prefetch_end();
     ram_stop();
     io_stop();
@@ -3495,7 +3496,118 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 #endif
 }
 
+// Mochirata M2 (MOCHI_DIRECT_AHEAD=1): the router look-ahead's predictions, read unbuffered into the stage buffers on two
+// background threads.  A prediction claims its stage buffer as the read-ahead does (claim_stage, ahead): a layer that asks
+// for it before the read lands waits for that read (the stage buffer is busy) instead of reading it a second time.  The
+// queue keeps the newest predictions: past kAheadMax waiting reads the oldest are dropped (their buffers released).
+void FileExpertSource::direct_ahead(int64_t layer, const int64_t* experts, int64_t n) {
+    constexpr size_t kAheadMax = 96;
+    if (n <= 0 || layer < 0 || layer >= n_layers_) return;
+    std::vector<AheadJob> jobs;
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        if (stage_blob_ == 0) return;
+        for (int64_t j = 0; j < n && j < 64; ++j) {
+            const int64_t e = experts[j];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+            if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy
+            size_t v = 0;
+            bool fill = false;
+            if (claim_stage((int64_t) index, v, fill, /*ahead=*/true) || !fill) continue;   // staged, being read, or no buffer
+            stage_pf_[v] = 1;
+            jobs.push_back({layer, e, v, stage_buf_[v].get()});
+        }
+    }
+    if (jobs.empty()) return;
+    warm_count_.fetch_add((int64_t) jobs.size(), std::memory_order_relaxed);
+    std::vector<AheadJob> dropped;
+    {
+        std::lock_guard<std::mutex> lk(ahead_mu_);
+        if (ahead_quit_) dropped = jobs;
+        else {
+            for (const AheadJob& a : jobs) ahead_q_.push_back(a);
+            while (ahead_q_.size() > kAheadMax) { dropped.push_back(ahead_q_.front()); ahead_q_.pop_front(); }
+            if (ahead_th_.empty())
+                for (int t = 0; t < 2; ++t)
+                    ahead_th_.emplace_back([this] {
+                        strata::platform::name_this_thread("mochi-ahead");
+                        std::vector<AheadJob> mine;
+                        std::vector<Fill> todo;
+                        for (;;) {
+                            {
+                                std::unique_lock<std::mutex> lk(ahead_mu_);
+                                ahead_cv_.wait(lk, [this] { return ahead_quit_ || !ahead_q_.empty(); });
+                                if (ahead_quit_ && ahead_q_.empty()) return;
+                                mine.clear();
+                                while (!ahead_q_.empty() && mine.size() < 16) { mine.push_back(ahead_q_.front()); ahead_q_.pop_front(); }
+                            }
+                            todo.clear();
+                            for (const AheadJob& a : mine) todo.push_back({a.v, a.layer, a.e, a.dst});
+                            const auto t0 = std::chrono::steady_clock::now();
+                            const bool ok = read_direct(todo.data(), todo.size());
+                            if (ok)
+                                for (const Fill& f : todo) verify_blob(f.layer, f.e, f.dst);
+                            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                            for (const Fill& f : todo) {
+                                if (ok) publish_stage(f.v, f.layer, true, us / (double) todo.size());
+                                else (void) fill_stage(f.v, f.layer, f.e, f.dst);
+                            }
+                            ahead_reads_.fetch_add(todo.size(), std::memory_order_relaxed);
+                        }
+                    });
+        }
+    }
+    ahead_cv_.notify_all();
+    if (!dropped.empty()) {
+        ahead_drops_.fetch_add(dropped.size(), std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(stage_mu_);
+            for (const AheadJob& a : dropped) {
+                stage_busy_[a.v] = 0;
+                stage_pf_[a.v] = 0;
+                stage_of_.erase(stage_key_[a.v]);
+                stage_key_[a.v] = -1;
+            }
+        }
+        stage_cv_.notify_all();
+    }
+}
+
+void FileExpertSource::ahead_stop() {
+    {
+        std::lock_guard<std::mutex> lk(ahead_mu_);
+        ahead_quit_ = true;
+    }
+    ahead_cv_.notify_all();
+    for (std::thread& t : ahead_th_) t.join();
+    ahead_th_.clear();
+    std::vector<AheadJob> left;
+    {
+        std::lock_guard<std::mutex> lk(ahead_mu_);
+        left.assign(ahead_q_.begin(), ahead_q_.end());
+        ahead_q_.clear();
+        ahead_quit_ = false;
+    }
+    if (!left.empty()) {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        for (const AheadJob& a : left) {
+            stage_busy_[a.v] = 0;
+            stage_pf_[a.v] = 0;
+            stage_of_.erase(stage_key_[a.v]);
+            stage_key_[a.v] = -1;
+        }
+    }
+    if (ahead_reads_.load() > 0 || ahead_drops_.load() > 0)
+        std::fprintf(stderr, "mochi M2: %llu experts read ahead unbuffered, %llu predictions dropped (queue full)\n",
+                     (unsigned long long) ahead_reads_.load(), (unsigned long long) ahead_drops_.load());
+}
+
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
+    if (!direct_.empty()) {   // Mochirata M2: unbuffered reads have no pages to warm
+        if (strata::mochi::direct_ahead()) direct_ahead(layer, experts, n);
+        return;
+    }
     if ((role_ptr_.empty() && !io_pf_) || n <= 0 || layer < 0 || layer >= n_layers_) return;
     uint32_t stamp;
     {

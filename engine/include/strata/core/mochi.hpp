@@ -21,4 +21,13 @@ inline bool resident_vram() {
     return on;
 }
 
+/// M2 (MOCHI_DIRECT_AHEAD=1): when the file tier reads unbuffered (Windows, a RAM budget: the reads bypass the file cache, so
+/// RAM stays free), the router look-ahead also runs and the experts it predicts for the next layers are read on background
+/// threads into the stage buffers, ahead of the layer that asks for them.  Officially the look-ahead only warms pages, and
+/// unbuffered reads have none, so it is off there and every miss is read when it is asked for.
+inline bool direct_ahead() {
+    static const bool on = env_on("MOCHI_DIRECT_AHEAD");
+    return on;
+}
+
 }  // namespace strata::mochi

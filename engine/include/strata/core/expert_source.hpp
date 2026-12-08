@@ -25,6 +25,7 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/mochi.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -1011,7 +1012,7 @@ public:
     bool io_sched() const { return io_sched_; }
     bool wants_scores() const override { return io_sched_ && io_pf_; }
     /// Not when the reads are unbuffered: the warmed pages would be read through the file cache, a second time.
-    bool warms() const override { return (!role_ptr_.empty() || io_pf_) && direct_.empty(); }
+    bool warms() const override { return (!role_ptr_.empty() || io_pf_) && (direct_.empty() || strata::mochi::direct_ahead()); }
     /// Of the blobs the file tier read for the decode, how many had been warmed for their layer beforehand.
     int64_t warmed_hits() const { return warm_hits_.load(std::memory_order_relaxed); }
     int64_t warmed() const { return warm_count_.load(std::memory_order_relaxed); }
@@ -1232,6 +1233,16 @@ private:
     std::atomic<uint64_t> stage_fence_waits_{0};      ///< refills that had to wait for a queued copy
     std::atomic<int64_t> ram_reads_{0};
     std::atomic<uint64_t> file_read_bytes_{0};
+    // ---- Mochirata M2 (MOCHI_DIRECT_AHEAD): the look-ahead's predictions read unbuffered on background threads
+    struct AheadJob { int64_t layer, e; size_t v; uint8_t* dst; };
+    std::mutex ahead_mu_;
+    std::condition_variable ahead_cv_;
+    std::deque<AheadJob> ahead_q_;
+    std::vector<std::thread> ahead_th_;
+    bool ahead_quit_ = false;
+    std::atomic<uint64_t> ahead_reads_{0}, ahead_drops_{0};
+    void direct_ahead(int64_t layer, const int64_t* experts, int64_t n);
+    void ahead_stop();
     // ---- the Linux I/O path (set_io_prefetch)
     bool io_pf_ = false;
     bool io_fill_ = false;                            ///< experts.bin: the workers only fill the page cache (large preads), no staging, nothing waits
